@@ -1,0 +1,39 @@
+# GraphQL schema example
+#
+# https://gqlgen.com/getting-started/
+
+type Product {
+  UUID: ID!
+  Name: String!
+  Price: Float!
+  Quantity: Int!
+}
+
+type ProductDto {
+  ProductId: ID!
+  Quantity: Int!
+}
+type OrderInfo {
+  UUID: ID!
+  Products: [Product]!
+  Status: String!
+  CheckoutUrl: String!
+}
+
+type User {
+  id: ID!
+  name: String!
+}
+
+type Query {
+  todos: [Todo!]!
+}
+
+input NewTodo {
+  text: String!
+  userId: String!
+}
+
+type Mutation {
+  createTodo(input: NewTodo!): Todo!
+}
