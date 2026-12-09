@@ -144,7 +144,7 @@ func (this *SalesService) HandleMessages(message amqp.Delivery) {
 		if err != nil {
 			log.Fatalf("Failed to decode notification '%v'\n", message.Body)
 		}
-		if notification.IsRegisting {
+		if notification.IsRegistering {
 			this.RegisterMailConsumer(notification)
 		} else {
 			this.UnregisterMailConsumer(notification)

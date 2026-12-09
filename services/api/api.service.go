@@ -269,7 +269,7 @@ func (this *MainApiService) PostRegisterEMail(context *gin.Context) {
 	}
 
 	notification := notifications.TrackSaleNotification{
-		IsRegisting: true,
+		IsRegistering: true,
 		Category:    request.Category,
 		Email:       request.Email,
 	}
@@ -298,7 +298,7 @@ func (this *MainApiService) DeleteRegisterEMail(context *gin.Context) {
 	}
 
 	notification := notifications.TrackSaleNotification{
-		IsRegisting: false,
+		IsRegistering: false,
 		Category:    request.Category,
 		Email:       request.Email,
 	}

@@ -32,9 +32,9 @@ tmux split-window -h -p 50 -t "$SESSION:dashboard.2" "docker compose logs -f del
 
 # 5. Split Bottom Row (Pane 4) into 3 equal columns: [ sales | consumer1 | consumer2 ]
 # Take 66% of Pane 4 for the right side (becomes Pane 5)
-tmux split-window -h -p 66 -t "$SESSION:dashboard.4" "docker compose logs -f consumer1"
-# Take 50% of the new Pane 5 for the final third (becomes Pane 6)
-tmux split-window -h -p 50 -t "$SESSION:dashboard.5" "docker compose logs -f consumer2"
+tmux split-window -h -p 66 -t "$SESSION:dashboard.4" "docker compose logs -f paymentmock"
+
+tmux split-window -h -p 66 -t "$SESSION:dashboard.4" "docker compose logs -f frontend"
 
 # Focus Pane 0 (Top TUI pane)
 tmux select-pane -t "$SESSION:dashboard.0"

@@ -1,7 +1,7 @@
 package notifications
 
 type TrackSaleNotification struct {
-	IsRegisting bool
+	IsRegistering bool
 	Category string
 	Email string
 }
