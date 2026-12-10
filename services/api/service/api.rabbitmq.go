@@ -1,4 +1,4 @@
-package main
+package service
 
 import (
 	"context"
@@ -50,9 +50,21 @@ func (this *MainApiService) HandleMessages(message amqp.Delivery) {
 	case events.PaymentEventCheckoutCreated.String():
 		this.handleCheckoutCreated(message)
 		log.Printf("Received a checkout created: %s", message.Body)
+	case events.SaleNotification.String():
+		this.handleSaleNotification(message)
+		log.Printf("Received a sale notification: %s", message.Body)
 	default:
 		log.Printf("routing key '%q' unkown\n", message.RoutingKey)
 	}
+}
+
+func (this *MainApiService) handleSaleNotification(message amqp.Delivery) {
+	notification := notifications.ClientSaleNotification{}
+	err := json.Unmarshal(message.Body, &notification)
+	if err != nil {
+		log.Fatalf("Failed to decode notification '%v'\n", message.Body)
+	}
+	this.SaleNotify(notification)
 }
 
 func (this *MainApiService) handlePaymentApproved(message amqp.Delivery) {
@@ -62,8 +74,8 @@ func (this *MainApiService) handlePaymentApproved(message amqp.Delivery) {
 		log.Fatalf("Failed to decode notification '%v'\n", message.Body)
 	}
 
-	this.ordersMutex.Lock()
-	defer this.ordersMutex.Unlock()
+	this.OrdersMutex.Lock()
+	defer this.OrdersMutex.Unlock()
 	order, ok := this.Orders[notification.OrderId]
 	if !ok {
 		log.Printf("invalid order id '%v'\n", notification.OrderId)
@@ -71,7 +83,7 @@ func (this *MainApiService) handlePaymentApproved(message amqp.Delivery) {
 	}
 	order.Status = mock.OrderStatusPaymentApproved
 	this.Orders[notification.OrderId] = order
-	this.broadcastOrder(order)
+	this.BroadcastOrder(order)
 }
 
 func (this *MainApiService) handleOrderSent(message amqp.Delivery) {
@@ -81,8 +93,8 @@ func (this *MainApiService) handleOrderSent(message amqp.Delivery) {
 		log.Fatalf("Failed to decode notification '%v'\n", message.Body)
 	}
 
-	this.ordersMutex.Lock()
-	defer this.ordersMutex.Unlock()
+	this.OrdersMutex.Lock()
+	defer this.OrdersMutex.Unlock()
 	order, ok := this.Orders[notification.OrderId]
 	if !ok {
 		log.Printf("invalid order id '%v'\n", notification.OrderId)
@@ -90,7 +102,7 @@ func (this *MainApiService) handleOrderSent(message amqp.Delivery) {
 	}
 	order.Status = mock.OrderStatusSent
 	this.Orders[notification.OrderId] = order
-	this.broadcastOrder(order)
+	this.BroadcastOrder(order)
 }
 
 func (this *MainApiService) handlePaymentRefused(message amqp.Delivery) {
@@ -108,9 +120,9 @@ func (this *MainApiService) handlePaymentRefused(message amqp.Delivery) {
 		return
 	}
 
-	this.publishEvent(notificationBytes, events.OrderDeletedEvent)
-	this.ordersMutex.Lock()
-	defer this.ordersMutex.Unlock()
+	this.PublishEvent(notificationBytes, events.OrderDeletedEvent)
+	this.OrdersMutex.Lock()
+	defer this.OrdersMutex.Unlock()
 	order, ok := this.Orders[notification.OrderId]
 	if !ok {
 		log.Printf("invalid order id '%v'\n", notification.OrderId)
@@ -118,7 +130,7 @@ func (this *MainApiService) handlePaymentRefused(message amqp.Delivery) {
 	}
 	order.Status = mock.OrderStatusPaymentDenied
 	this.Orders[notification.OrderId] = order
-	this.broadcastOrder(order)
+	this.BroadcastOrder(order)
 }
 
 func (this *MainApiService) handleStoreOk(message amqp.Delivery) {
@@ -128,8 +140,8 @@ func (this *MainApiService) handleStoreOk(message amqp.Delivery) {
 		log.Fatalf("Failed to decode notification '%v'\n", message.Body)
 	}
 
-	this.ordersMutex.Lock()
-	defer this.ordersMutex.Unlock()
+	this.OrdersMutex.Lock()
+	defer this.OrdersMutex.Unlock()
 	order, ok := this.Orders[notification.OrderId]
 	if !ok {
 		log.Printf("invalid order id '%v'\n", notification.OrderId)
@@ -137,7 +149,7 @@ func (this *MainApiService) handleStoreOk(message amqp.Delivery) {
 	}
 	order.Status = mock.OrderStatusStockReserved
 	this.Orders[notification.OrderId] = order
-	this.broadcastOrder(order)
+	this.BroadcastOrder(order)
 }
 
 func (this *MainApiService) handleStoreUnavailable(message amqp.Delivery) {
@@ -155,9 +167,9 @@ func (this *MainApiService) handleStoreUnavailable(message amqp.Delivery) {
 		return
 	}
 
-	this.publishEvent(notificationBytes, events.OrderDeletedEvent)
-	this.ordersMutex.Lock()
-	defer this.ordersMutex.Unlock()
+	this.PublishEvent(notificationBytes, events.OrderDeletedEvent)
+	this.OrdersMutex.Lock()
+	defer this.OrdersMutex.Unlock()
 	order, ok := this.Orders[notification.OrderId]
 	if !ok {
 		log.Printf("invalid order id '%v'\n", notification.OrderId)
@@ -165,7 +177,7 @@ func (this *MainApiService) handleStoreUnavailable(message amqp.Delivery) {
 	}
 	order.Status = mock.OrderStatusOutOfStock
 	this.Orders[notification.OrderId] = order
-	this.broadcastOrder(order)
+	this.BroadcastOrder(order)
 }
 
 func (this *MainApiService) handleCheckoutCreated(message amqp.Delivery) {
@@ -176,8 +188,8 @@ func (this *MainApiService) handleCheckoutCreated(message amqp.Delivery) {
 		return
 	}
 
-	this.ordersMutex.Lock()
-	defer this.ordersMutex.Unlock()
+	this.OrdersMutex.Lock()
+	defer this.OrdersMutex.Unlock()
 	order, ok := this.Orders[notification.OrderId]
 	if !ok {
 		log.Printf("invalid order id '%v'\n", notification.OrderId)
@@ -185,10 +197,10 @@ func (this *MainApiService) handleCheckoutCreated(message amqp.Delivery) {
 	}
 	order.CheckoutUrl = notification.CheckoutUrl
 	this.Orders[notification.OrderId] = order
-	this.broadcastOrder(order)
+	this.BroadcastOrder(order)
 }
 
-func (this *MainApiService) sendNotification(object any, event interfaces.Event) {
+func (this *MainApiService) SendNotification(object any, event interfaces.Event) {
 	notification, err := json.Marshal(object)
 	if err != nil {
 		log.Printf("failed to serialize notification: %v\n", err)
@@ -246,7 +258,7 @@ func (this *MainApiService) SendToECommerceExchange(publishing amqp.Publishing, 
 	log.Printf(" [x] Sent %s\n", publishing.Body)
 }
 
-func (this *MainApiService) publishEvent(payload []byte, routingKey events.OrderEvent) {
+func (this *MainApiService) PublishEvent(payload []byte, routingKey events.OrderEvent) {
 	privateKey, err := helpers.ReadPrivateKeyPEM("./services/api/main.pem")
 	if err != nil {
 		log.Fatalf("Failed to read private key: %v", err)
@@ -269,7 +281,7 @@ func (this *MainApiService) publishEvent(payload []byte, routingKey events.Order
 	)
 }
 
-func (this *MainApiService) publishSaleEvent(payload []byte, routingKey events.SaleEvent) {
+func (this *MainApiService) PublishSaleEvent(payload []byte, routingKey events.SaleEvent) {
 	privateKey, err := helpers.ReadPrivateKeyPEM("./services/api/main.pem")
 	if err != nil {
 		log.Fatalf("Failed to read private key: %v", err)

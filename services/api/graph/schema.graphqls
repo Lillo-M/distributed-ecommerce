@@ -2,6 +2,10 @@
 #
 # https://gqlgen.com/getting-started/
 
+type SaleNotification {
+  Category: String!
+}
+
 type Product {
   UUID: ID!
   Name: String!
@@ -9,10 +13,15 @@ type Product {
   Quantity: Int!
 }
 
-type ProductDto {
+input ProductDto {
   ProductId: ID!
   Quantity: Int!
 }
+
+input CreateOrderRequest {
+  products: [ProductDto]!
+}
+
 type OrderInfo {
   UUID: ID!
   Products: [Product]!
@@ -26,14 +35,16 @@ type User {
 }
 
 type Query {
-  todos: [Todo!]!
-}
-
-input NewTodo {
-  text: String!
-  userId: String!
+  orders: [OrderInfo]!
+  products: [Product]!
 }
 
 type Mutation {
-  createTodo(input: NewTodo!): Todo!
+  createOrder(input: CreateOrderRequest!): ID!
+  RegisterSaleInterest(clientID: String!, category: String!, isRegistering: Boolean!): Boolean!
+}
+
+type Subscription {
+  ordersInfo: [OrderInfo]!
+  saleInterest: SaleNotification
 }

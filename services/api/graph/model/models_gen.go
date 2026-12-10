@@ -2,22 +2,40 @@
 
 package model
 
+type CreateOrderRequest struct {
+	Products []*ProductDto `json:"products"`
+}
+
 type Mutation struct {
 }
 
-type NewTodo struct {
-	Text   string `json:"text"`
-	UserID string `json:"userId"`
+type OrderInfo struct {
+	UUID        string     `json:"UUID"`
+	Products    []*Product `json:"Products"`
+	Status      string     `json:"Status"`
+	CheckoutURL string     `json:"CheckoutUrl"`
+}
+
+type Product struct {
+	UUID     string  `json:"UUID"`
+	Name     string  `json:"Name"`
+	Price    float64 `json:"Price"`
+	Quantity int32   `json:"Quantity"`
+}
+
+type ProductDto struct {
+	ProductID string `json:"ProductId"`
+	Quantity  int32  `json:"Quantity"`
 }
 
 type Query struct {
 }
 
-type Todo struct {
-	ID   string `json:"id"`
-	Text string `json:"text"`
-	Done bool   `json:"done"`
-	User *User  `json:"user"`
+type SaleNotification struct {
+	Category string `json:"Category"`
+}
+
+type Subscription struct {
 }
 
 type User struct {

@@ -7,18 +7,209 @@ package graph
 
 import (
 	"context"
+	"eCommerce/pkg/dtos"
+	"eCommerce/pkg/events"
+	"eCommerce/pkg/mock"
+	"eCommerce/pkg/notifications"
 	"eCommerce/services/api/graph/model"
-	"fmt"
+	"encoding/json"
+	"uuid"
 )
 
 // CreateTodo is the resolver for the createTodo field.
-func (r *mutationResolver) CreateTodo(ctx context.Context, input model.NewTodo) (*model.Todo, error) {
-	panic(fmt.Errorf("not implemented: CreateTodo - createTodo"))
+func (r *mutationResolver) CreateOrder(ctx context.Context, input model.CreateOrderRequest) (string, error) {
+	var this = r.Api
+	products := make([]dtos.ProductDto, 0, len(input.Products))
+	for _, p := range input.Products {
+		if p == nil {
+			continue
+		}
+		products = append(products, dtos.ProductDto{
+			ProductId: p.ProductID,
+			Quantity:  int(p.Quantity),
+		})
+	}
+
+	notification := notifications.CreateOrderNotification{
+		Id:       uuid.New().String(),
+		Products: products,
+	}
+
+	notificationBytes, err := json.Marshal(notification)
+	if err != nil {
+		return "", err
+	}
+
+	if this.Products == nil {
+		productsList, err := this.GetStoreProducts()
+		if err != nil {
+			return "", err
+		}
+		this.Products = productsList
+	}
+
+	// 1. Initialize a slice to hold the combined products
+	orderProducts := make([]mock.Product, 0, len(input.Products))
+
+	// 2. Loop through the incoming DTO items
+	for _, dtoProduct := range input.Products {
+
+		// 3. Find the matching original product in your catalog/list
+		for _, originalProduct := range this.Products { // Replace with your actual products list variable
+			if originalProduct.UUID == dtoProduct.ProductID {
+
+				// 4. Create the new instance combining DTO (Quantity) + Original (Name, Price, Id)
+				orderProducts = append(orderProducts, mock.Product{
+					UUID:     originalProduct.UUID,
+					Name:     originalProduct.Name,
+					Price:    originalProduct.Price,
+					Quantity: int(dtoProduct.Quantity),
+				})
+
+				break // Found the match, stop searching the catalog for this item
+			}
+		}
+	}
+
+	// 5. Assign the finalized slice to your OrderInfo
+	order := mock.OrderInfo{
+		UUID:     notification.Id,
+		Products: orderProducts,
+		Status:   mock.OrderStatusCreated,
+	}
+
+	this.OrdersMutex.Lock()
+	this.Orders[order.UUID] = order
+	this.OrdersMutex.Unlock()
+	this.BroadcastOrder(order)
+
+	this.PublishEvent(notificationBytes, events.OrderCreatedEvent)
+
+	return order.UUID, nil
+}
+
+// RegisterSaleInterest is the resolver for the RegisterSaleInterest field.
+func (r *mutationResolver) RegisterSaleInterest(ctx context.Context, clientID string, category string, isRegistering bool) (bool, error) {
+	notif := notifications.TrackSaleNotification{
+		ClientId:    clientID,
+		Category:    category,
+		IsRegisting: isRegistering,
+	}
+	body, err := json.Marshal(notif)
+	if err != nil {
+		return false, err
+	}
+
+	r.Api.PublishSaleEvent(body, events.SaleInterest)
+	return true, nil
 }
 
 // Todos is the resolver for the todos field.
-func (r *queryResolver) Todos(ctx context.Context) ([]*model.Todo, error) {
-	panic(fmt.Errorf("not implemented: Todos - todos"))
+func (r *queryResolver) Orders(ctx context.Context) ([]*model.OrderInfo, error) {
+	var this = r.Api
+	var orderList []mock.OrderInfo
+	this.OrdersMutex.RLock()
+	for _, order := range this.Orders {
+		orderList = append(orderList, order)
+	}
+	this.OrdersMutex.RUnlock()
+	result := make([]*model.OrderInfo, 0, len(orderList))
+	for _, item := range orderList {
+		products := make([]*model.Product, 0, len(item.Products))
+		for _, p := range item.Products {
+			products = append(products, &model.Product{
+				UUID:     p.UUID,
+				Name:     p.Name,
+				Price:    p.Price,
+				Quantity: int32(p.Quantity),
+			})
+		}
+
+		result = append(result, &model.OrderInfo{
+			UUID:        item.UUID,
+			Products:    products,
+			Status:      string(item.Status),
+			CheckoutURL: item.CheckoutUrl,
+		})
+	}
+
+	return result, nil
+}
+
+// Products is the resolver for the products field.
+func (r *queryResolver) Products(ctx context.Context) ([]*model.Product, error) {
+	var this = r.Api
+	productsList, err := this.GetStoreProducts()
+	if err != nil {
+		return nil, err
+	}
+
+	result := make([]*model.Product, 0, len(productsList))
+	for _, p := range productsList {
+		result = append(result, &model.Product{
+			UUID:     p.UUID,
+			Name:     p.Name,
+			Price:    p.Price,
+			Quantity: int32(p.Quantity),
+		})
+	}
+
+	return result, nil
+}
+
+// OrdersInfo is the resolver for the ordersInfo field.
+func (r *subscriptionResolver) OrdersInfo(ctx context.Context) (<-chan []*model.OrderInfo, error) {
+	// Create an ID and channel for each active subscription. We will push changes into this channel.
+	// When a new subscription is created by the client, this resolver will fire first.
+	id := uuid.New()
+	infos := make(chan []*model.OrderInfo, 1)
+
+	// Start a goroutine to allow for cleaning up subscriptions that are disconnected.
+	// This go routine will only get past Done() when a client terminates the subscription. This allows us
+	// to only then remove the reference from the list of ChatObservers since it is no longer needed.
+	go func() {
+		<-ctx.Done()
+		r.Mu.Lock()
+		delete(r.OrdersObservers, id)
+		r.Mu.Unlock()
+	}()
+	r.Mu.Lock()
+	// Keep a reference of the channel so that we can push changes into it when new messages are posted.
+	r.OrdersObservers[id] = infos
+	r.Mu.Unlock()
+	// This is optional, and this allows newly subscribed clients to get a list of all the messages that have been
+	// posted so far. Upon subscribing the client will be pushed the messages once, further changes are handled
+	// in the PostMessage mutation.
+	r.OrdersObservers[id] <- r.OrdersInformation
+	return infos, nil
+}
+
+// SaleInterest is the resolver for the saleInterest field.
+func (r *subscriptionResolver) SaleInterest(ctx context.Context) (<-chan *model.SaleNotification, error) {
+	id := uuid.New()
+	ch := make(chan *model.SaleNotification, 1)
+
+	clientId, _ := ctx.Value("clientId").(string)
+
+	go func() {
+		<-ctx.Done()
+		r.Mu.Lock()
+		delete(r.SaleObservers, id)
+		r.Mu.Unlock()
+		close(ch)
+	}()
+
+	r.Mu.Lock()
+	if r.SaleObservers == nil {
+		r.SaleObservers = make(map[uuid.UUID]SaleSubscriber)
+	}
+	r.SaleObservers[id] = SaleSubscriber{
+		ClientId: clientId,
+		Chan:     ch,
+	}
+	r.Mu.Unlock()
+
+	return ch, nil
 }
 
 // Mutation returns MutationResolver implementation.
@@ -27,7 +218,11 @@ func (r *Resolver) Mutation() MutationResolver { return &mutationResolver{r} }
 // Query returns QueryResolver implementation.
 func (r *Resolver) Query() QueryResolver { return &queryResolver{r} }
 
+// Subscription returns SubscriptionResolver implementation.
+func (r *Resolver) Subscription() SubscriptionResolver { return &subscriptionResolver{r} }
+
 type (
-	mutationResolver struct{ *Resolver }
-	queryResolver    struct{ *Resolver }
+	mutationResolver     struct{ *Resolver }
+	queryResolver        struct{ *Resolver }
+	subscriptionResolver struct{ *Resolver }
 )

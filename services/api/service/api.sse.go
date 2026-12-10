@@ -1,9 +1,8 @@
-package main
+package service
 
 import (
 	"eCommerce/pkg/mock"
 	"io"
-	"log"
 	"net/http"
 	"time"
 
@@ -16,37 +15,28 @@ const (
 )
 
 // registra um novo cliente SSE e retorna o canal por onde ele recebe as atualizações dos pedidos
-func (this *MainApiService) subscribeSSE() chan mock.OrderInfo {
+func (this *MainApiService) SubscribeSSE() chan mock.OrderInfo {
 	client := make(chan mock.OrderInfo, sseClientBufferSize)
 
-	this.sseMutex.Lock()
-	if this.sseClients == nil {
-		this.sseClients = make(map[chan mock.OrderInfo]struct{})
+	this.SseMutex.Lock()
+	if this.SseClients == nil {
+		this.SseClients = make(map[chan mock.OrderInfo]struct{})
 	}
-	this.sseClients[client] = struct{}{}
-	this.sseMutex.Unlock()
+	this.SseClients[client] = struct{}{}
+	this.SseMutex.Unlock()
 
 	return client
 }
 
-func (this *MainApiService) unsubscribeSSE(client chan mock.OrderInfo) {
-	this.sseMutex.Lock()
-	delete(this.sseClients, client)
-	this.sseMutex.Unlock()
+func (this *MainApiService) UnsubscribeSSE(client chan mock.OrderInfo) {
+	this.SseMutex.Lock()
+	delete(this.SseClients, client)
+	this.SseMutex.Unlock()
 }
 
 // envia a nova versão do pedido para todos os clientes SSE conectados
-func (this *MainApiService) broadcastOrder(order mock.OrderInfo) {
-	this.sseMutex.Lock()
-	defer this.sseMutex.Unlock()
-
-	for client := range this.sseClients {
-		select {
-		case client <- order:
-		default:
-			log.Printf("SSE client too slow, dropping update of order '%v'\n", order.UUID)
-		}
-	}
+func (this *MainApiService) BroadcastOrder(order mock.OrderInfo) {
+	this.Broadcast(order)
 }
 
 // GET /events?orderId=<id>&orderId=<id>...
@@ -58,8 +48,8 @@ func (this *MainApiService) GetEvents(context *gin.Context) {
 		clientOrders[orderId] = true
 	}
 
-	client := this.subscribeSSE()
-	defer this.unsubscribeSSE(client)
+	client := this.SubscribeSSE()
+	defer this.UnsubscribeSSE(client)
 
 	context.Header("Content-Type", "text/event-stream")
 	context.Header("Cache-Control", "no-cache")
@@ -67,13 +57,13 @@ func (this *MainApiService) GetEvents(context *gin.Context) {
 	context.Status(http.StatusOK)
 
 	// estado atual primeiro, para o cliente não perder eventos anteriores à conexão
-	this.ordersMutex.RLock()
+	this.OrdersMutex.RLock()
 	for orderId := range clientOrders {
 		if order, ok := this.Orders[orderId]; ok {
 			context.SSEvent("order", order)
 		}
 	}
-	this.ordersMutex.RUnlock()
+	this.OrdersMutex.RUnlock()
 	context.Writer.Flush()
 
 	heartbeat := time.NewTicker(sseHeartbeatPeriod)

@@ -1,12 +1,25 @@
 // =============================================================================
 // Frontend do e-commerce distribuído
-// Conversa apenas com o MS Principal (API Gateway): REST para comandos e
-// consultas, SSE (GET /events) para acompanhar o status dos pedidos.
+// Conversa apenas com o MS Principal (API Gateway) via GraphQL (/query):
+// queries e mutations para consultas e comandos, e subscriptions WebSocket
+// (ordersInfo e saleInterest) para acompanhar pedidos e promoções em tempo real.
 // =============================================================================
 
 // Endereço do API Gateway. Padrão: docker-compose (porta 80).
 // Para outro endereço, abra a página com ?api=http://localhost:8080
-const API_URL = new URLSearchParams(location.search).get("api") || "http://localhost";
+const API_URL = (new URLSearchParams(location.search).get("api") || "http://localhost:8080").replace(/\/+$/, "");
+
+// Documentos GraphQL usados pela página (nomes de campo exatamente como no schema)
+const QUERY_PRODUTOS = `query { products { UUID Name Price Quantity } }`;
+const QUERY_PEDIDOS = `query { orders { UUID Status CheckoutUrl Products { UUID Name Price Quantity } } }`;
+const MUTACAO_CRIAR_PEDIDO = `mutation CriarPedido($input: CreateOrderRequest!) { createOrder(input: $input) }`;
+const MUTACAO_INTERESSE_PROMOCAO = `
+  mutation RegistrarInteresse($clientID: String!, $category: String!, $isRegistering: Boolean!) {
+    RegisterSaleInterest(clientID: $clientID, category: $category, isRegistering: $isRegistering)
+  }
+`;
+const SUBSCRICAO_PEDIDOS = `subscription { ordersInfo { UUID Status CheckoutUrl Products { UUID Name Price Quantity } } }`;
+const SUBSCRICAO_PROMOCOES = `subscription { saleInterest { Category } }`;
 
 // Etapas exibidas na linha do tempo de cada pedido (status vindos do backend)
 const ETAPAS = [
@@ -31,12 +44,16 @@ const MENSAGENS = {
 };
 
 const estado = {
-    produtos: [],              // catálogo vindo de GET /products
-    carrinho: new Map(),       // uuid do produto -> quantidade
-    pedidos: new Map(),        // uuid do pedido -> último OrderInfo recebido
-    meusPedidos: carregarMeusPedidos(), // uuids dos pedidos feitos neste navegador
-    abasPagamento: new Map(),  // uuid do pedido -> aba aberta aguardando a URL de checkout
-    fonteEventos: null,        // conexão SSE atual
+    clientId: carregarOuCriarClientId(), // UUID único deste navegador para inscrições de promoções
+    produtos: [],                        // catálogo vindo da query products
+    carrinho: new Map(),                 // uuid do produto -> quantidade
+    pedidos: new Map(),                  // uuid do pedido -> último OrderInfo recebido
+    meusPedidos: carregarMeusPedidos(),  // uuids dos pedidos feitos neste navegador
+    promocoes: [],                       // notificações de promoção recebidas em tempo real
+    abasPagamento: new Map(),            // uuid do pedido -> aba aberta aguardando a URL de checkout
+    socket: null,                        // conexão WebSocket da subscription atual
+    reconexoes: 0,                       // tentativas seguidas de reconexão (controla a espera)
+    temporizadorReconexao: null,
 };
 
 // -----------------------------------------------------------------------------
@@ -67,14 +84,28 @@ function avisar(mensagem, tipo = "sucesso") {
     while (avisos.length > MAX_AVISOS) avisos[0].remove();
 }
 
-async function api(metodo, caminho, corpo) {
-    const resposta = await fetch(API_URL + caminho, {
-        method: metodo,
-        headers: corpo ? { "Content-Type": "application/json" } : {},
-        body: corpo ? JSON.stringify(corpo) : undefined,
+function gerarUuid() {
+    if (crypto && typeof crypto.randomUUID === "function") {
+        return crypto.randomUUID();
+    }
+    return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+        const r = (Math.random() * 16) | 0;
+        const v = c === "x" ? r : (r & 0x3) | 0x8;
+        return v.toString(16);
     });
-    if (!resposta.ok) throw new Error(`${metodo} ${caminho} respondeu ${resposta.status}`);
-    return resposta.json();
+}
+
+function carregarOuCriarClientId() {
+    try {
+        let id = localStorage.getItem("clientId");
+        if (!id) {
+            id = gerarUuid();
+            localStorage.setItem("clientId", id);
+        }
+        return id;
+    } catch {
+        return gerarUuid();
+    }
 }
 
 function carregarMeusPedidos() {
@@ -92,6 +123,23 @@ function salvarMeusPedidos() {
 }
 
 // -----------------------------------------------------------------------------
+// GraphQL — consultas e comandos em POST /query
+// -----------------------------------------------------------------------------
+async function graphql(consulta, variaveis) {
+    const resposta = await fetch(`${API_URL}/query`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ query: consulta, variables: variaveis }),
+    });
+    if (!resposta.ok) throw new Error(`GraphQL respondeu ${resposta.status}`);
+    const corpo = await resposta.json();
+    if (corpo.errors && corpo.errors.length > 0) throw new Error(corpo.errors[0].message);
+    return corpo.data;
+}
+
+// -----------------------------------------------------------------------------
 // Navegação entre as abas (#catalogo, #pedidos, #promocoes)
 // -----------------------------------------------------------------------------
 function mostrarPagina() {
@@ -105,12 +153,13 @@ function mostrarPagina() {
 }
 
 // -----------------------------------------------------------------------------
-// Catálogo — GET /products
+// Catálogo — query products
 // -----------------------------------------------------------------------------
 async function carregarProdutos() {
     try {
-        estado.produtos = (await api("GET", "/products")) || [];
-        estado.produtos.sort((a, b) => a.name.localeCompare(b.name));
+        const dados = await graphql(QUERY_PRODUTOS);
+        estado.produtos = dados.products || [];
+        estado.produtos.sort((a, b) => a.Name.localeCompare(b.Name));
         renderizarProdutos();
         renderizarCarrinho();
     } catch (erro) {
@@ -121,10 +170,10 @@ async function carregarProdutos() {
 function renderizarProdutos() {
     $("#produtos").innerHTML = estado.produtos.map((produto) => `
         <article class="produto">
-            <h3>${escaparHtml(produto.name)}</h3>
-            <span class="preco">${formatarPreco(produto.price)}</span>
-            <span class="estoque">${produto.quantity > 0 ? `${produto.quantity} em estoque` : "Esgotado"}</span>
-            <button class="btn" data-adicionar="${produto.uuid}" ${produto.quantity > 0 ? "" : "disabled"}>
+            <h3>${escaparHtml(produto.Name)}</h3>
+            <span class="preco">${formatarPreco(produto.Price)}</span>
+            <span class="estoque">${produto.Quantity > 0 ? `${produto.Quantity} em estoque` : "Esgotado"}</span>
+            <button class="btn" data-adicionar="${produto.UUID}" ${produto.Quantity > 0 ? "" : "disabled"}>
                 Adicionar ao carrinho
             </button>
         </article>
@@ -132,14 +181,14 @@ function renderizarProdutos() {
 }
 
 // -----------------------------------------------------------------------------
-// Carrinho e criação do pedido — POST /orders
+// Carrinho e criação do pedido — mutation createOrder
 // -----------------------------------------------------------------------------
 function alterarCarrinho(uuid, delta) {
-    const produto = estado.produtos.find((p) => p.uuid === uuid);
+    const produto = estado.produtos.find((p) => p.UUID === uuid);
     const quantidade = (estado.carrinho.get(uuid) || 0) + delta;
 
     if (quantidade <= 0) estado.carrinho.delete(uuid);
-    else estado.carrinho.set(uuid, Math.min(quantidade, produto ? produto.quantity : quantidade));
+    else estado.carrinho.set(uuid, Math.min(quantidade, produto ? produto.Quantity : quantidade));
 
     renderizarCarrinho();
 }
@@ -147,12 +196,12 @@ function alterarCarrinho(uuid, delta) {
 function renderizarCarrinho() {
     let total = 0;
     const itens = [...estado.carrinho].map(([uuid, quantidade]) => {
-        const produto = estado.produtos.find((p) => p.uuid === uuid);
+        const produto = estado.produtos.find((p) => p.UUID === uuid);
         if (!produto) return "";
-        total += produto.price * quantidade;
+        total += produto.Price * quantidade;
         return `
             <li>
-                <span>${escaparHtml(produto.name)}</span>
+                <span>${escaparHtml(produto.Name)}</span>
                 <span class="carrinho-qtd">
                     <button class="btn btn-secundario btn-pequeno" data-diminuir="${uuid}">−</button>
                     ${quantidade}
@@ -168,26 +217,30 @@ function renderizarCarrinho() {
 
 async function finalizarPedido() {
     // A aba é aberta já no clique (senão o navegador bloqueia o pop-up) e recebe
-    // a URL do Mock de Pagamento quando o evento de checkout chegar pelo SSE.
+    // a URL do Mock de Pagamento quando o CheckoutUrl chegar pela subscription.
     const aba = window.open("", "_blank");
     if (aba) aba.document.write("<title>Pagamento</title><p style='font-family:sans-serif'>Aguardando o link de pagamento…</p>");
 
+    // o input CreateOrderRequest espera { products: [{ ProductId, Quantity }] }
     const produtos = [...estado.carrinho].map(([uuid, quantidade]) => ({ ProductId: uuid, Quantity: quantidade }));
 
     try {
-        const pedido = await api("POST", "/orders", { Products: produtos });
-        estado.meusPedidos.unshift(pedido.UUID);
-        salvarMeusPedidos();
-        if (aba) estado.abasPagamento.set(pedido.UUID, aba);
+        // a mutation devolve apenas o UUID; o pedido completo chega pela subscription
+        const dados = await graphql(MUTACAO_CRIAR_PEDIDO, { input: { products: produtos } });
+        const pedidoId = dados.createOrder;
 
-        receberPedido(pedido);
-        // passa a acompanhar o novo pedido pelo SSE (o estado atual chega ao reconectar)
-        conectarEventos();
+        estado.meusPedidos.unshift(pedidoId);
+        salvarMeusPedidos();
+        if (aba) estado.abasPagamento.set(pedidoId, aba);
 
         estado.carrinho.clear();
         renderizarCarrinho();
         avisar("Pedido criado! Acompanhe o status em Pedidos.");
         location.hash = "#pedidos";
+
+        // busca o estado atual dos pedidos para exibir o novo na hora;
+        // as próximas atualizações vêm pela subscription
+        carregarPedidos();
     } catch (erro) {
         if (aba) aba.close();
         avisar(`Falha ao criar o pedido: ${erro.message}`, "erro");
@@ -195,31 +248,121 @@ async function finalizarPedido() {
 }
 
 // -----------------------------------------------------------------------------
-// Acompanhamento dos pedidos — SSE em GET /events?orderId=...
-// A API só transmite os pedidos informados; a cada pedido novo a conexão é refeita
-// com a lista atualizada (ao conectar, a API envia o estado atual de cada um).
+// Subscriptions em tempo real (WebSocket /query — protocolo graphql-transport-ws)
+// Mantém duas operações multiplexadas no mesmo socket:
+//   - "pedidos":   ordersInfo
+//   - "promocoes": saleInterest (associado ao clientId enviado no connection_init)
 // -----------------------------------------------------------------------------
-const MAX_PEDIDOS_ACOMPANHADOS = 50;
+const SUBSCRICAO_PEDIDOS_ID = "pedidos";
+const SUBSCRICAO_PROMOCOES_ID = "promocoes";
 
-function conectarEventos() {
-    if (estado.fonteEventos) estado.fonteEventos.close();
+function enviarMensagem(mensagem) {
+    if (estado.socket && estado.socket.readyState === WebSocket.OPEN) {
+        estado.socket.send(JSON.stringify(mensagem));
+    }
+}
 
-    const ids = estado.meusPedidos.slice(0, MAX_PEDIDOS_ACOMPANHADOS);
-    const parametros = new URLSearchParams(ids.map((id) => ["orderId", id]));
-    const fonte = new EventSource(`${API_URL}/events?${parametros}`);
-    estado.fonteEventos = fonte;
+function conectarSubscricao() {
+    clearTimeout(estado.temporizadorReconexao);
+
+    if (estado.socket) {
+        estado.socket.onclose = null;
+        estado.socket.close();
+    }
+    estado.socket = null;
+
+    definirConexao("Conectando…", "");
+    const url = API_URL.replace(/^http/, "ws") + "/query";
+    let socket;
+    try {
+        socket = new WebSocket(url, "graphql-transport-ws");
+    } catch {
+        definirConexao("Reconectando…", "offline");
+        agendarReconexao();
+        return;
+    }
+    estado.socket = socket;
+
+    socket.onopen = () => {
+        // Envia clientId no payload de inicialização para o backend associar a sessão WS
+        enviarMensagem({
+            type: "connection_init",
+            payload: { clientId: estado.clientId },
+        });
+    };
+    socket.onmessage = (evento) => receberMensagem(JSON.parse(evento.data));
+    socket.onclose = () => {
+        if (estado.socket !== socket) return;
+        estado.socket = null;
+        definirConexao("Reconectando…", "offline");
+        agendarReconexao();
+    };
+}
+
+function agendarReconexao() {
+    estado.reconexoes += 1;
+    const espera = Math.min(1000 * 2 ** (estado.reconexoes - 1), 10000);
+    estado.temporizadorReconexao = setTimeout(conectarSubscricao, espera);
+}
+
+function receberMensagem(mensagem) {
+    switch (mensagem.type) {
+        case "connection_ack":
+            estado.reconexoes = 0;
+            definirConexao("Tempo real ativo", "online");
+            enviarMensagem({
+                id: SUBSCRICAO_PEDIDOS_ID,
+                type: "subscribe",
+                payload: { query: SUBSCRICAO_PEDIDOS },
+            });
+            enviarMensagem({
+                id: SUBSCRICAO_PROMOCOES_ID,
+                type: "subscribe",
+                payload: { query: SUBSCRICAO_PROMOCOES },
+            });
+            break;
+        case "next":
+            if (mensagem.payload && mensagem.payload.data) {
+                if (mensagem.id === SUBSCRICAO_PEDIDOS_ID || mensagem.payload.data.ordersInfo) {
+                    receberListaPedidos(mensagem.payload.data.ordersInfo);
+                }
+                if (mensagem.id === SUBSCRICAO_PROMOCOES_ID || mensagem.payload.data.saleInterest) {
+                    receberPromocao(mensagem.payload.data.saleInterest);
+                }
+            }
+            break;
+        case "ping":
+            enviarMensagem({ type: "pong" });
+            break;
+        case "error":
+            console.error("Erro na subscription:", mensagem.payload);
+            break;
+        case "complete":
+            if (estado.socket) {
+                estado.socket.onclose = null;
+                estado.socket.close();
+            }
+            estado.socket = null;
+            agendarReconexao();
+            break;
+    }
+}
+
+function receberListaPedidos(pedidos) {
+    (pedidos || []).forEach(receberPedido);
+}
+
+function definirConexao(texto, classe) {
     const indicador = $("#conexao");
+    indicador.textContent = texto;
+    indicador.className = classe ? `conexao ${classe}` : "conexao";
+}
 
-    fonte.onopen = () => {
-        indicador.textContent = "Tempo real ativo";
-        indicador.className = "conexao online";
-    };
-    // o EventSource reconecta sozinho; ao voltar, a API reenvia o estado atual
-    fonte.onerror = () => {
-        indicador.textContent = "Reconectando…";
-        indicador.className = "conexao offline";
-    };
-    fonte.addEventListener("order", (evento) => receberPedido(JSON.parse(evento.data)));
+async function carregarPedidos() {
+    try {
+        const dados = await graphql(QUERY_PEDIDOS);
+        receberListaPedidos(dados.orders);
+    } catch { /* sem estado extra: a subscription cobre as atualizações */ }
 }
 
 function receberPedido(pedido) {
@@ -232,7 +375,6 @@ function receberPedido(pedido) {
         avisar(MENSAGENS[pedido.Status], FALHAS[pedido.Status] ? "erro" : "sucesso");
     }
 
-    // estoque mudou: atualiza o catálogo
     if (anterior && anterior.Status !== pedido.Status && pedido.Status !== "OrderCreated") {
         carregarProdutos();
     }
@@ -278,15 +420,14 @@ function renderizarPedido(pedido) {
     }).join("");
 
     const itens = (pedido.Products || [])
-        .map((p) => `${p.quantity}× ${escaparHtml(p.name)}`)
+        .map((p) => `${p.Quantity}× ${escaparHtml(p.Name)}`)
         .join(" · ");
-    const total = (pedido.Products || []).reduce((soma, p) => soma + p.price * p.quantity, 0);
+    const total = (pedido.Products || []).reduce((soma, p) => soma + p.Price * p.Quantity, 0);
 
     let selo = `<span class="selo">Em andamento</span>`;
     if (falha) selo = `<span class="selo erro">${falha.rotulo}</span>`;
     if (pedido.Status === "OrderSent") selo = `<span class="selo sucesso">Concluído</span>`;
 
-    // o link de pagamento fica disponível enquanto o pagamento não for decidido
     const botaoPagamento = pedido.CheckoutUrl && pedido.Status === "StockReserved"
         ? `<a class="btn" href="${escaparHtml(pedido.CheckoutUrl)}" target="_blank">Ir para o pagamento</a>`
         : "";
@@ -304,15 +445,11 @@ function renderizarPedido(pedido) {
 }
 
 // -----------------------------------------------------------------------------
-// Promoções — POST / DELETE /sales/register
-// O backend registra uma categoria por requisição, então enviamos uma por categoria marcada.
+// Promoções — inscrição por clientId (UUID) e exibição em tempo real
 // -----------------------------------------------------------------------------
-async function alterarInteresse(evento, metodo) {
+async function alterarInteresse(evento, inscrever) {
     evento.preventDefault();
-    const formulario = $("#form-promocoes");
-    if (!formulario.reportValidity()) return;
 
-    const email = $("#email").value.trim();
     const categorias = [...document.querySelectorAll("input[name=categoria]:checked")].map((c) => c.value);
     if (categorias.length === 0) {
         avisar("Selecione ao menos uma categoria.", "erro");
@@ -320,15 +457,59 @@ async function alterarInteresse(evento, metodo) {
     }
 
     try {
-        await Promise.all(categorias.map((categoria) =>
-            api(metodo, "/sales/register", { Email: email, Category: categoria })));
+        await Promise.all(categorias.map((category) =>
+            graphql(MUTACAO_INTERESSE_PROMOCAO, {
+                clientID: estado.clientId,
+                category,
+                isRegistering: inscrever,
+            })
+        ));
         const lista = categorias.join(", ");
-        avisar(metodo === "POST"
+        avisar(inscrever
             ? `Inscrito nas promoções das categorias: ${lista}.`
             : `Interesse cancelado nas categorias: ${lista}.`);
     } catch (erro) {
         avisar(`Não foi possível atualizar o interesse: ${erro.message}`, "erro");
     }
+}
+
+function receberPromocao(promocao) {
+    if (!promocao || !promocao.Category) return;
+
+    const item = {
+        id: gerarUuid(),
+        category: promocao.Category,
+        recebidaEm: new Date().toLocaleTimeString("pt-BR", {
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+        }),
+    };
+
+    estado.promocoes.unshift(item);
+    avisar(`Promoção ativa na Categoria ${item.category}!`);
+    renderizarPromocoes();
+}
+
+function renderizarPromocoes() {
+    const contador = $("#contador-promocoes");
+    contador.hidden = estado.promocoes.length === 0;
+    contador.textContent = estado.promocoes.length;
+
+    if (estado.promocoes.length === 0) {
+        $("#lista-promocoes").innerHTML = `<p class="vazio">Nenhuma promoção recebida ainda. Inscreva-se em uma categoria ao lado.</p>`;
+        return;
+    }
+
+    $("#lista-promocoes").innerHTML = estado.promocoes.map((promo) => `
+        <div class="promocao-item">
+            <div>
+                <span class="selo sucesso">Categoria ${escaparHtml(promo.category)}</span>
+                <strong>Promoção em andamento!</strong>
+            </div>
+            <span class="promocao-hora">${escaparHtml(promo.recebidaEm)}</span>
+        </div>
+    `).join("");
 }
 
 // -----------------------------------------------------------------------------
@@ -342,12 +523,18 @@ document.addEventListener("click", (evento) => {
 });
 
 $("#btn-finalizar").addEventListener("click", finalizarPedido);
-$("#form-promocoes").addEventListener("submit", (e) => alterarInteresse(e, "POST"));
-$("#btn-cancelar-interesse").addEventListener("click", (e) => alterarInteresse(e, "DELETE"));
+$("#form-promocoes").addEventListener("submit", (e) => alterarInteresse(e, true));
+$("#btn-cancelar-interesse").addEventListener("click", (e) => alterarInteresse(e, false));
+$("#btn-limpar-promocoes").addEventListener("click", () => {
+    estado.promocoes = [];
+    renderizarPromocoes();
+});
 window.addEventListener("hashchange", mostrarPagina);
 
+$("#cliente-uuid").textContent = estado.clientId;
 mostrarPagina();
 renderizarCarrinho();
 renderizarPedidos();
+renderizarPromocoes();
 carregarProdutos();
-conectarEventos();
+conectarSubscricao();

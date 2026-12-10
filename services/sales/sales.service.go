@@ -21,18 +21,24 @@ import (
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
-	resend "github.com/resend/resend-go/v4"
 )
 
-type MailConsumer struct {
-	Email string
+type SaleSubscriber struct {
+	ClientId string
+}
+
+// ClientSaleNotification carries both the subscribed client ID and the sale event.
+// Move this to pkg/notifications if other services consume it directly.
+type ClientSaleNotification struct {
+	ClientId string
+	Sale     notifications.SaleNotification
 }
 
 type SalesService struct {
 	interfaces.Service
-	MailConsumers map[string][]MailConsumer
-	// protege MailConsumers: alterado pelo consumidor RabbitMQ e lido pelo gerador de promoções
-	mailConsumersMutex sync.RWMutex
+	Subscribers map[string][]SaleSubscriber
+	// protege Subscribers: alterado pelo consumidor RabbitMQ e lido pelo gerador de promoções
+	subscribersMutex sync.RWMutex
 }
 
 const (
@@ -48,16 +54,15 @@ var saleCategories = []string{
 }
 
 func CreateSalesService() (*SalesService, error) {
-	var sales *SalesService = &SalesService{}
-	var err error
+	sales := &SalesService{}
 
-	err = sales.InitRMQChannel()
+	err := sales.InitRMQChannel()
 	if err != nil {
 		helpers.LogErrorMessage(err, "Failed to init RabbitMQ Channel")
 		return nil, err
 	}
 
-	var salesExchange = exchanges.GetSalesExchangeInfo()
+	salesExchange := exchanges.GetSalesExchangeInfo()
 	err = sales.Channel.ExchangeDeclare(
 		salesExchange.Name, // name
 		salesExchange.Type, // type
@@ -67,7 +72,6 @@ func CreateSalesService() (*SalesService, error) {
 		false,              // no-wait
 		nil,                // arguments
 	)
-
 	if err != nil {
 		helpers.LogErrorMessage(err, "Failed to declare a exchange")
 		sales.CloseRMQChannel()
@@ -86,68 +90,74 @@ func CreateSalesService() (*SalesService, error) {
 	}
 
 	// o mapa precisa existir antes do consumidor começar a receber inscrições
-	sales.MailConsumers = make(map[string][]MailConsumer)
+	sales.Subscribers = make(map[string][]SaleSubscriber)
 
 	sales.StartConsuming(sales.HandleMessages)
 
 	return sales, nil
 }
 
-func (this *SalesService) RegisterMailConsumer(notification notifications.TrackSaleNotification) {
+func (this *SalesService) RegisterSubscriber(notification notifications.TrackSaleNotification) {
 	// TODO: sanitize and validate this notification (check if the category exists)
-	this.mailConsumersMutex.Lock()
-	defer this.mailConsumersMutex.Unlock()
+	this.subscribersMutex.Lock()
+	defer this.subscribersMutex.Unlock()
 
 	if !slices.Contains(saleCategories, notification.Category) {
-		log.Printf("Unknown sale category '%v', ignoring interest of '%v'\n", notification.Category, notification.Email)
+		log.Printf("Unknown sale category '%v', ignoring interest of client '%v'\n", notification.Category, notification.ClientId)
 		return
 	}
-	alreadyRegistered := slices.ContainsFunc(this.MailConsumers[notification.Category],
-		func(el MailConsumer) bool {
-			return el.Email == notification.Email
+	alreadyRegistered := slices.ContainsFunc(this.Subscribers[notification.Category],
+		func(el SaleSubscriber) bool {
+			return el.ClientId == notification.ClientId
 		})
 	if alreadyRegistered {
 		return
 	}
 
-	if this.MailConsumers[notification.Category] == nil {
-		this.MailConsumers[notification.Category] = make([]MailConsumer, 0)
+	if this.Subscribers[notification.Category] == nil {
+		this.Subscribers[notification.Category] = make([]SaleSubscriber, 0)
 	}
-	this.MailConsumers[notification.Category] = append(this.MailConsumers[notification.Category], MailConsumer{notification.Email})
+	this.Subscribers[notification.Category] = append(this.Subscribers[notification.Category], SaleSubscriber{
+		ClientId: notification.ClientId,
+	})
+	log.Printf("Client '%s' subscribed to category '%s'\n", notification.ClientId, notification.Category)
 }
 
-func (this *SalesService) UnregisterMailConsumer(notification notifications.TrackSaleNotification) {
+func (this *SalesService) UnregisterSubscriber(notification notifications.TrackSaleNotification) {
 	// TODO: sanitize and validate this notification (check if the category exists)
-	this.mailConsumersMutex.Lock()
-	defer this.mailConsumersMutex.Unlock()
+	this.subscribersMutex.Lock()
+	defer this.subscribersMutex.Unlock()
 
-	if len(this.MailConsumers[notification.Category]) <= 0 {
+	if len(this.Subscribers[notification.Category]) <= 0 {
 		return
 	}
-	s := slices.IndexFunc(this.MailConsumers[notification.Category],
-		func(el MailConsumer) bool {
-			return el.Email == notification.Email
+	idx := slices.IndexFunc(this.Subscribers[notification.Category],
+		func(el SaleSubscriber) bool {
+			return el.ClientId == notification.ClientId
 		})
-	if s == -1 {
+	if idx == -1 {
 		return
 	}
-	this.MailConsumers[notification.Category] = append(this.MailConsumers[notification.Category][:s],
-		this.MailConsumers[notification.Category][s+1:]...)
+	this.Subscribers[notification.Category] = append(
+		this.Subscribers[notification.Category][:idx],
+		this.Subscribers[notification.Category][idx+1:]...,
+	)
+	log.Printf("Client '%s' unsubscribed from category '%s'\n", notification.ClientId, notification.Category)
 }
 
 func (this *SalesService) HandleMessages(message amqp.Delivery) {
 	switch message.RoutingKey {
 	case events.SaleInterest.String():
-		log.Printf("Received an track sale: %s", message.Body)
+		log.Printf("Received track sale: %s", message.Body)
 		notification := notifications.TrackSaleNotification{}
 		err := json.Unmarshal(message.Body, &notification)
 		if err != nil {
-			log.Fatalf("Failed to decode notification '%v'\n", message.Body)
+			log.Fatalf("Failed to decode notification '%s': %v\n", message.Body, err)
 		}
 		if notification.IsRegisting {
-			this.RegisterMailConsumer(notification)
+			this.RegisterSubscriber(notification)
 		} else {
-			this.UnregisterMailConsumer(notification)
+			this.UnregisterSubscriber(notification)
 		}
 	default:
 		log.Fatalf("Unknown routing key '%v'\n", message.RoutingKey)
@@ -155,7 +165,7 @@ func (this *SalesService) HandleMessages(message amqp.Delivery) {
 }
 
 func (this *SalesService) generateSales() {
-	for true {
+	for {
 		time.Sleep(salesInterval)
 		value, err := rand.Int(rand.Reader, big.NewInt(100))
 		if err != nil {
@@ -163,61 +173,73 @@ func (this *SalesService) generateSales() {
 			return
 		}
 		v := value.Int64()
+
 		var notification notifications.SaleNotification
+		var routingKey interfaces.Event
+
 		switch {
 		case v < 33:
 			notification = notifications.SaleNotification{Category: strings.Split(events.SaleCategoryA.String(), ".")[2]}
-			this.sendNotification(
-				notification,
-				events.SaleCategoryA,
-			)
+			routingKey = events.SaleCategoryA
 		case v >= 33 && v < 67:
 			notification = notifications.SaleNotification{Category: strings.Split(events.SaleCategoryB.String(), ".")[2]}
-			this.sendNotification(
-				notification,
-				events.SaleCategoryB,
-			)
+			routingKey = events.SaleCategoryB
 		case v >= 67 && v < 100:
 			notification = notifications.SaleNotification{Category: strings.Split(events.SaleCategoryC.String(), ".")[2]}
-			this.sendNotification(
-				notification,
-				events.SaleCategoryC,
-			)
+			routingKey = events.SaleCategoryC
 		default:
 			log.Fatalf("Invalid rand output")
 		}
-		this.NotifyMailConsumers(notification)
+
+		this.sendSalesExchangeNotification(notification, routingKey)
+		this.NotifySubscribers(notification, events.SaleNotification)
 	}
 }
 
-func (this *SalesService) NotifyMailConsumers(notification notifications.SaleNotification) {
-	client := resend.NewClient(this.Config.EMailApiKey)
+func (this *SalesService) NotifySubscribers(sale notifications.SaleNotification, routingKey interfaces.Event) {
+	// copia a lista para não segurar o lock durante as publicações no RabbitMQ
+	this.subscribersMutex.RLock()
+	subscribers := slices.Clone(this.Subscribers[sale.Category])
+	this.subscribersMutex.RUnlock()
 
-	// copia a lista para não segurar o lock durante as chamadas HTTP ao Resend
-	this.mailConsumersMutex.RLock()
-	consumers := slices.Clone(this.MailConsumers[notification.Category])
-	this.mailConsumersMutex.RUnlock()
-
-	for _, consumer := range consumers {
-		params := &resend.SendEmailRequest{
-			From:    "DistributedECommerce <onboarding@resend.dev>",
-			To:      []string{consumer.Email},
-			Subject: "Sale " + "Category " + notification.Category,
-			Html:    "<p>The category <strong>" + notification.Category + "</strong> is on sale!</p>",
+	for _, subscriber := range subscribers {
+		payload := ClientSaleNotification{
+			ClientId: subscriber.ClientId,
+			Sale:     sale,
 		}
-
-		sent, err := client.Emails.Send(params)
-		if err != nil {
-			// uma falha no envio não pode derrubar o serviço (e perder os interesses cadastrados)
-			log.Printf("failed to send email to '%v': %v", consumer.Email, err)
-			continue
-		}
-
-		log.Printf("email sent: %s", sent.Id)
+		this.sendECommerceNotification(payload, routingKey)
 	}
 }
 
-func (this *SalesService) sendNotification(object any, event interfaces.Event) {
+func (this *SalesService) sendECommerceNotification(object any, event interfaces.Event) {
+	notification, err := json.Marshal(object)
+	if err != nil {
+		log.Printf("failed to serialize request: %v\n", err)
+		return
+	}
+
+	privateKey, err := helpers.ReadPrivateKeyPEM(salesPrivateKeyDirectory)
+	if err != nil {
+		log.Fatalf("Failed to read private key: %v", err)
+	}
+
+	checksum := sha256.Sum256(notification)
+
+	signature, err := rsa.SignPSS(crand.Reader, privateKey, crypto.SHA256, checksum[:], nil)
+	if err != nil {
+		log.Fatalf("Failed to sign payload: %v", err)
+	}
+	this.SendToECommerceExchange(
+		amqp.Publishing{
+			ContentType: "application/json",
+			Headers:     amqp.Table{"x-signature": signature},
+			Body:        notification,
+		},
+		event,
+	)
+}
+
+func (this *SalesService) sendSalesExchangeNotification(object any, event interfaces.Event) {
 	notification, err := json.Marshal(object)
 	if err != nil {
 		log.Printf("failed to serialize request: %v\n", err)
@@ -249,11 +271,26 @@ func (this *SalesService) SendToSalesExchange(publishing amqp.Publishing, routin
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	var err = this.Channel.PublishWithContext(ctx,
+	err := this.Channel.PublishWithContext(ctx,
 		exchanges.GetSalesExchangeInfo().Name, // exchange
 		routingKey.String(),                   // routing key
 		false,                                 // mandatory
 		false,                                 // immediate
+		publishing,
+	)
+	helpers.FailOnError(err, "Failed to publish a message")
+	log.Printf(" [x] Sent %s\n", publishing.Body)
+}
+
+func (this *SalesService) SendToECommerceExchange(publishing amqp.Publishing, routingKey interfaces.Event) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var err = this.Channel.PublishWithContext(ctx,
+		exchanges.GetEcommerceExchangeInfo().Name, // exchange
+		routingKey.String(),                       // routing key
+		false,                                     // mandatory
+		false,                                     // immediate
 		publishing,
 	)
 	helpers.FailOnError(err, "Failed to publish a message")

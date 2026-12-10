@@ -20,6 +20,8 @@ services:
   store:
     image: golang:alpine
     container_name: ms-store
+    ports:
+      - "7000:8080"
     restart: on-failure
     volumes:
       - .:/app
@@ -137,6 +139,7 @@ services:
     container_name: ms-api
     ports:
       - "80:80"
+      - "8080:8080"
     restart: on-failure
     volumes:
       - .:/app

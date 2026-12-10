@@ -11,18 +11,18 @@
     <header>
         <div class="header-topo">
             <h1 class="logo">Distributed <span>eCommerce</span></h1>
-            <!-- Estado da conexão SSE com o API Gateway -->
-            <span id="conexao" class="conexao" title="Conexão SSE com o API Gateway">Conectando…</span>
+            <!-- Estado da conexão WebSocket (subscriptions GraphQL) com o API Gateway -->
+            <span id="conexao" class="conexao" title="Conexão WebSocket (subscriptions GraphQL) com o API Gateway">Conectando…</span>
         </div>
         <nav>
             <a href="#catalogo">Catálogo</a>
             <a href="#pedidos">Pedidos <span id="contador-pedidos" class="contador" hidden></span></a>
-            <a href="#promocoes">Promoções</a>
+            <a href="#promocoes">Promoções <span id="contador-promocoes" class="contador" hidden></span></a>
         </nav>
     </header>
 
     <main>
-        <!-- Catálogo: produtos (GET /products) + carrinho (POST /orders) -->
+        <!-- Catálogo: produtos (query products) + carrinho (mutation createOrder) -->
         <section id="catalogo" class="pagina">
             <div class="catalogo-layout">
                 <div>
@@ -42,7 +42,7 @@
             </div>
         </section>
 
-        <!-- Pedidos: status em tempo real recebido via SSE (GET /events) -->
+        <!-- Pedidos: status em tempo real recebido via subscription ordersInfo (WebSocket /query) -->
         <section id="pedidos" class="pagina" hidden>
             <h2>Meus pedidos</h2>
             <div id="lista-pedidos">
@@ -50,32 +50,43 @@
             </div>
         </section>
 
-        <!-- Promoções: registrar / cancelar interesse (POST e DELETE /sales/register) -->
+        <!-- Promoções: inscrição por clientId (UUID) + feed em tempo real via subscription saleInterest -->
         <section id="promocoes" class="pagina" hidden>
-            <h2>Promoções por e-mail</h2>
-            <form id="form-promocoes" class="secao-bloco form-promocoes">
-                <p>Receba um e-mail sempre que uma das categorias escolhidas entrar em promoção.</p>
+            <h2>Promoções em tempo real</h2>
+            <div class="promocoes-layout">
+                <form id="form-promocoes" class="secao-bloco form-promocoes">
+                    <p>Selecione as categorias para receber alertas instantâneos de promoção neste navegador.</p>
 
-                <label for="email">E-mail</label>
-                <input id="email" type="email" placeholder="voce@exemplo.com" required>
+                    <p class="cliente-id">ID do cliente: <code id="cliente-uuid"></code></p>
 
-                <span class="rotulo">Categorias</span>
-                <div class="categorias">
-                    <label><input type="checkbox" name="categoria" value="A" checked> Categoria A</label>
-                    <label><input type="checkbox" name="categoria" value="B"> Categoria B</label>
-                    <label><input type="checkbox" name="categoria" value="C"> Categoria C</label>
+                    <span class="rotulo">Categorias</span>
+                    <div class="categorias">
+                        <label><input type="checkbox" name="categoria" value="A" checked> Categoria A</label>
+                        <label><input type="checkbox" name="categoria" value="B"> Categoria B</label>
+                        <label><input type="checkbox" name="categoria" value="C"> Categoria C</label>
+                    </div>
+
+                    <div class="form-botoes">
+                        <button type="submit" class="btn">Inscrever</button>
+                        <button type="button" id="btn-cancelar-interesse" class="btn btn-secundario">Cancelar interesse</button>
+                    </div>
+                </form>
+
+                <div class="secao-bloco">
+                    <div class="promocoes-cabecalho">
+                        <h3>Promoções recebidas</h3>
+                        <button type="button" id="btn-limpar-promocoes" class="btn btn-secundario btn-pequeno">Limpar</button>
+                    </div>
+                    <div id="lista-promocoes" class="lista-promocoes">
+                        <p class="vazio">Nenhuma promoção recebida ainda. Inscreva-se em uma categoria ao lado.</p>
+                    </div>
                 </div>
-
-                <div class="form-botoes">
-                    <button type="submit" class="btn">Inscrever</button>
-                    <button type="button" id="btn-cancelar-interesse" class="btn btn-secundario">Cancelar interesse</button>
-                </div>
-            </form>
+            </div>
         </section>
     </main>
 
     <footer>
-        <p>Sistemas Distribuídos · UTFPR · Trabalho 3 (REST, MOM e SSE)</p>
+        <p>Sistemas Distribuídos · UTFPR · Trabalho 3 (REST, MOM e GraphQL Subscriptions)</p>
     </footer>
 
     <div id="toasts" class="toasts"></div>

@@ -1,4 +1,4 @@
-package main
+package service
 
 import (
 	"context"
@@ -29,9 +29,9 @@ type Store struct {
 	Products      map[string]mock.Product
 	OrderNotifications map[string]notifications.CreateOrderNotification
 	// protege Products: lido pelo handler do Gin e alterado pela goroutine consumidora do RabbitMQ
-	productsMutex sync.RWMutex
+	ProductsMutex sync.RWMutex
 	// ordem original dos produtos em store.json, mantida ao persistir
-	productsOrder []string
+	ProductsOrder []string
 }
 
 const (
@@ -97,7 +97,7 @@ func (this *Store) initProductsMap(products []mock.Product) {
 	this.Products = make(map[string]mock.Product)
 	for _, product := range products {
 		this.Products[product.UUID] = product
-		this.productsOrder = append(this.productsOrder, product.UUID)
+		this.ProductsOrder = append(this.ProductsOrder, product.UUID)
 	}
 }
 
@@ -123,8 +123,8 @@ func (this *Store) hasStock(productsOrdered []dtos.ProductDto) bool {
 
 // persiste o estado atual do estoque em store.json (chamar com productsMutex travado)
 func (this *Store) saveProducts() {
-	productsList := make([]mock.Product, 0, len(this.productsOrder))
-	for _, productId := range this.productsOrder {
+	productsList := make([]mock.Product, 0, len(this.ProductsOrder))
+	for _, productId := range this.ProductsOrder {
 		productsList = append(productsList, this.Products[productId])
 	}
 
@@ -135,11 +135,11 @@ func (this *Store) saveProducts() {
 
 func (this *Store) GetProductsStore(context *gin.Context) {
 	var productsList []mock.Product
-	this.productsMutex.RLock()
+	this.ProductsMutex.RLock()
 	for _, product := range this.Products {
 		productsList = append(productsList, product)
 	}
-	this.productsMutex.RUnlock()
+	this.ProductsMutex.RUnlock()
 	context.IndentedJSON(http.StatusOK, productsList)
 }
 
@@ -172,8 +172,8 @@ func (this *Store) handleOrderCreated(message amqp.Delivery) {
 		log.Fatalf("Failed to decode notification '%v'\n", message.Body)
 	}
 
-	this.productsMutex.Lock()
-	defer this.productsMutex.Unlock()
+	this.ProductsMutex.Lock()
+	defer this.ProductsMutex.Unlock()
 
 	log.Printf("Received an order of:\n")
 	for _, product := range notification.Products {
@@ -231,8 +231,8 @@ func (this *Store) handleOrderDeleted(message amqp.Delivery) {
 
 	log.Printf("Received an delete notification for the order '%v'\n", notification.OrderId)
 
-	this.productsMutex.Lock()
-	defer this.productsMutex.Unlock()
+	this.ProductsMutex.Lock()
+	defer this.ProductsMutex.Unlock()
 
 	// pedidos recusados por falta de estoque não chegam a ser reservados, então não há o que estornar
 	order, ok := this.OrderNotifications[notification.OrderId]

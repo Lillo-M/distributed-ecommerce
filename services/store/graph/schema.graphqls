@@ -1,0 +1,14 @@
+# GraphQL schema example
+#
+# https://gqlgen.com/getting-started/
+
+type Product {
+  UUID: ID!
+  Name: String!
+  Price: Float!
+  Quantity: Int!
+}
+
+type Query {
+  products: [Product!]!
+}
